@@ -714,6 +714,7 @@ class ValuationEngineProductRfrSwap(ValuationEngineProduct):
         self.notional_ = self.product_.notional
         self.fixed_rate_ = self.product_.fixed_rate
 
+        
         # resolve valuation parameters
         self.vpc_: ValuationParametersCollection = valuation_parameters_collection
         assert self.vpc_.has_vp_type(FundingIndexParameter._vp_type)
@@ -901,7 +902,50 @@ class ValuationEngineProductOvernightIndexBasisSwap(ValuationEngineProduct):
     ):
         super().__init__(model, valuation_parameters_collection, product, request)
 
-        ## TODO
+        ## get info from product
+        self.currency_ = product.currency
+        self.effective_date_ = product.effective_date
+        self.termination_date_ = product.termination_date
+        self.on_index_1 = product.on_index_1
+        self.on_index_2 = product.on_index_2
+        self.spread_ = product.spread
+        self.pay_or_rec_ = product.pay_or_rec
+        self.compounding_method = product.compounding_method
+        # Two floating legs for basis swap
+        self.leg_1_sign_ = -1.0 if self.pay_or_rec_ == PayOrReceive.PAY else 1.0
+        self.leg_2_sign_ = -self.leg_1_sign_
+        self.notional_ = self.product_.notional
+        self.spread_over_leg_1_ = product.spread
+        
+
+        
+
+        # resolve valuation parameters
+        self.vpc_: ValuationParametersCollection = valuation_parameters_collection
+        assert self.vpc_.has_vp_type(FundingIndexParameter._vp_type)
+        self.funding_vp_: FundingIndexParameter = self.vpc_.get_vp_from_build_method_collection(
+            FundingIndexParameter._vp_type
+        )
+        
+        self.floating_leg_1_engine_ = ValuationEngineInterestRateStream(
+        self.model_, self.vpc_, product.floating_leg_1, request
+        )
+        self.floating_leg_1_basis_engine_ = ValuationEngineInterestRateStream(
+            self.model_, self.vpc_, product.floating_leg_1_basis, request
+        )
+        self.floating_leg_1_wo_basis_engine_ = ValuationEngineInterestRateStream(
+            self.model_, self.vpc_, product.floating_leg_1_wo_basis, request
+        )
+        self.floating_leg_2_engine_ = ValuationEngineInterestRateStream(
+            self.model_, self.vpc_, product.floating_leg_2, request
+        )
+
+        self.float_1_value_ = 0.0
+        self.float_2_value_ = 0.0
+        self.float_1_cash_ = 0.0
+        self.float_2_cash_ = 0.0
+        self.annuity_ = 0.0
+        self.par_rate_or_spread_ = 0.0
 
     @classmethod
     def val_engine_type(cls) -> str:
@@ -922,7 +966,30 @@ class ValuationEngineProductOvernightIndexBasisSwap(ValuationEngineProduct):
         - self.annuity_             : annuity factor derived from Leg 1 basis engine
         - self.par_rate_or_spread_  : fair spread of the swap
         '''
-        pass
+        # Leg 1 basis leg
+        self.floating_leg_1_engine_.calculate_value()
+        self.floating_leg_1_wo_basis_engine_.calculate_value()
+        self.floating_leg_1_basis_engine_.calculate_value()
+        self.float_1_value_ = self.floating_leg_1_basis_engine_.value_
+        self.float_1_cash_ = self.floating_leg_1_basis_engine_.cash_
+
+        # Leg 2
+        self.floating_leg_2_engine_.calculate_value()
+        self.float_2_value_ = self.floating_leg_2_engine_.value_
+        self.float_2_cash_ = self.floating_leg_2_engine_.cash_
+
+        self.value_ = (
+            self.leg_1_sign_ * self.float_1_value_ + self.leg_2_sign_ * self.float_2_value_
+        )
+        self.cash_ = (
+            self.leg_1_sign_ * self.float_1_cash_ + self.leg_2_sign_ * self.float_2_cash_
+        )
+
+        self.annuity_ = self.floating_leg_1_basis_engine_.value_ / self.spread_over_leg_1_
+        
+        self.par_rate_or_spread_ = (
+            (self.float_2_value_ - self.floating_leg_1_wo_basis_engine_.value_) / self.annuity_
+        )
 
     def calculate_first_order_risk(
         self, gradient=None, scaler: float = 1.0, accumulate: bool = False
@@ -930,7 +997,25 @@ class ValuationEngineProductOvernightIndexBasisSwap(ValuationEngineProduct):
         
         ## TODO: similar to calculate_value, calculate the risk of two legs separately, 
         # and accumulate the risk into local_grad, then add to input gradient
-        pass
+        local_grad = []
+        self.model_.resize_gradient(local_grad)
+
+        #leg 1
+        self.floating_leg_1_engine_.calculate_first_order_risk(
+            local_grad, scaler=self.leg_1_sign_ * scaler, accumulate=True
+        )
+
+        # leg2
+        self.floating_leg_2_engine_.calculate_first_order_risk(
+            local_grad, scaler=self.leg_2_sign_ * scaler, accumulate=True
+        )
+        self.model_.resize_gradient(gradient)
+        if accumulate:
+            for i in range(len(gradient)):
+                gradient[i] += local_grad[i]
+        else:
+            gradient[:] = local_grad
+
 
     def create_cash_flows_report(self) -> CashflowsReport:
         """
@@ -947,8 +1032,74 @@ class ValuationEngineProductOvernightIndexBasisSwap(ValuationEngineProduct):
 
         ## TODO: Implement the two loops (Leg 1 and Leg 2) described above.
         """
+        this_cf = CashflowsReport()
+
+        #leg 1
+        n1 = self.product_.floating_leg_1.num_cashflows()
+        for i in range(n1):
+            cf = self.product_.floating_leg_1.cashflow(i)
+            pay_date = getattr(cf, "payment_date", None) or cf.last_date
+            on_index = getattr(cf, "on_index", None)
+            index_name = on_index.name() if on_index is not None else None
+            payoff = self.floating_leg_1_engine_.payoffs_[i]
+            df = self.floating_leg_1_engine_.dfs_[i]
+            pv = (payoff * df
+                  if self.value_date < pay_date 
+                  else (payoff if self.value_date == pay_date else 0.0))
             
-        pass
+            this_cf.add_row(
+                0,
+                self.product_.product_type,
+                self.val_engine_type(),
+                abs(cf.notional),
+                self.leg_1_sign_,
+                pay_date,
+                payoff,
+                pv,
+                df,
+                fixing_date=getattr(cf, "termination_date", None),
+                start_date=getattr(cf, "effective_date", None),
+                end_date=getattr(cf, "termination_date", None),
+                accrued=self.floating_leg_1_engine_.accruals_[i],
+                
+                index_or_fixed=index_name,
+                index_value=self.floating_leg_1_engine_.fwds_[i],
+            )
+
+        #leg 2
+        n2 = self.product_.floating_leg_2.num_cashflows()
+        for i in range(n2):
+            cf = self.product_.floating_leg_2.cashflow(i)
+            pay_date = getattr(cf, "payment_date", None) or cf.last_date
+            on_index = getattr(cf, "on_index", None)
+            index_name = on_index.name() if on_index is not None else None
+
+            payoff = self.floating_leg_2_engine_.payoffs_[i]
+            df = self.floating_leg_2_engine_.dfs_[i]
+            index_value=self.floating_leg_2_engine_.fwds_[i]
+            pv = (payoff * df
+                  if self.value_date < pay_date 
+                  else (payoff if self.value_date == pay_date else 0.0))
+            
+            this_cf.add_row(
+                1,
+                self.product_.product_type,
+                self.val_engine_type(),
+                abs(cf.notional),
+                self.leg_2_sign_,
+                pay_date,
+                payoff,
+                pv,
+                df,
+                fixing_date=getattr(cf, "termination_date", None),
+                start_date=getattr(cf, "effective_date", None),
+                end_date=getattr(cf, "termination_date", None),
+                accrued=self.floating_leg_2_engine_.accruals_[i],
+                index_or_fixed=index_name,
+                index_value=self.floating_leg_2_engine_.fwds_[i]
+            )
+        return this_cf
+        
 
     def get_value_and_cash(self) -> PVCashReport:
         report = PVCashReport(self.currency_)
@@ -975,8 +1126,33 @@ class ValuationEngineProductOvernightIndexBasisSwap(ValuationEngineProduct):
 
         ## TODO: Implement the steps above.
         """
-        pass
+        local_grad = []
+        self.model_.resize_gradient(local_grad)
+        a = self.annuity_
+        b = self.par_rate_or_spread_
 
+        self.floating_leg_2_engine_.calculate_first_order_risk(
+            local_grad, scaler = 1.0 / a, accumulate= True
+        )
+        
+        self.floating_leg_1_wo_basis_engine_.calculate_first_order_risk(
+            local_grad, scaler=-1.0 / a, accumulate=True
+        )
+
+        self.floating_leg_1_basis_engine_.calculate_first_order_risk(
+        local_grad, scaler=-b / (a * self.spread_), accumulate=True
+        )
+        return local_grad
+    
+ValuationEngineProductRegistry().register(
+    (
+        YieldCurve._model_type.to_string(),
+        ProductOvernightIndexBasisSwap._product_type,
+        AnalyticValParam._vp_type,
+    ),
+    ValuationEngineProductOvernightIndexBasisSwap,
+)
+    
 class ValuationEngineProductFXForward(ValuationEngineProduct):
 
     def __init__(
